@@ -5,55 +5,93 @@ Author: Lucas Santos | TrustIT
 Version: 1.0.0
 """
 
-import subprocess
-import json
+from __future__ import annotations
+
 import datetime
-import sys
+import html
+import json
 import socket
-import re
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-
 
 # ─── CONSTANTS ────────────────────────────────────────────────────────────────
 
 # Event IDs monitored
-EID_LOGON_FAILURE   = 4625   # Failed logon
-EID_SPECIAL_LOGON   = 4672   # Special privileges assigned (admin)
-EID_PROCESS_CREATE  = 4688   # New process created
-EID_ACCOUNT_CREATED = 4720   # User account created
-EID_LOGON_SUCCESS   = 4624   # Successful logon
-EID_ACCOUNT_LOCKED  = 4740   # User account locked out
-EID_PASS_CHANGED    = 4723   # Password change attempt
-EID_PASS_RESET      = 4724   # Password reset
-EID_GROUP_CHANGED   = 4732   # Member added to security group
-EID_AUDIT_CLEARED   = 1102   # Security audit log was cleared
-EID_SCHED_TASK      = 4698   # Scheduled task created
+EID_LOGON_FAILURE = 4625  # Failed logon
+EID_SPECIAL_LOGON = 4672  # Special privileges assigned (admin)
+EID_PROCESS_CREATE = 4688  # New process created
+EID_ACCOUNT_CREATED = 4720  # User account created
+EID_LOGON_SUCCESS = 4624  # Successful logon
+EID_ACCOUNT_LOCKED = 4740  # User account locked out
+EID_PASS_CHANGED = 4723  # Password change attempt
+EID_PASS_RESET = 4724  # Password reset
+EID_GROUP_CHANGED = 4732  # Member added to security group
+EID_AUDIT_CLEARED = 1102  # Security audit log was cleared
+EID_SCHED_TASK = 4698  # Scheduled task created
 
-BRUTE_FORCE_THRESHOLD   = 5    # failures per source within window
+BRUTE_FORCE_THRESHOLD = 5  # failures per source within window
 LATERAL_MOVEMENT_THRESHOLD = 3  # unique source IPs for same account
 WINDOW_MINUTES = 15
+PRIV_ESC_WINDOW_SECONDS = 120  # 4688 must follow 4672 within this window
+LOCKOUT_CRITICAL_THRESHOLD = 5
+DEFAULT_HOURS_BACK = 24
+
+IGNORED_SOURCES = ("", "-", "UNKNOWN", "::1", "127.0.0.1")
 
 SUSPICIOUS_PROCESSES = {
-    "mimikatz.exe", "meterpreter.exe", "nc.exe", "ncat.exe", "psexec.exe",
-    "wce.exe", "fgdump.exe", "gsecdump.exe", "pwdump.exe",
-    "procdump.exe", "wmiexec.exe", "smbexec.exe",
+    "mimikatz.exe",
+    "meterpreter.exe",
+    "nc.exe",
+    "ncat.exe",
+    "psexec.exe",
+    "wce.exe",
+    "fgdump.exe",
+    "gsecdump.exe",
+    "pwdump.exe",
+    "procdump.exe",
+    "wmiexec.exe",
+    "smbexec.exe",
 }
 
 LOLBAS_PROCESSES = {
-    "certutil.exe", "bitsadmin.exe", "mshta.exe", "regsvr32.exe",
-    "wscript.exe", "cscript.exe", "installutil.exe", "msiexec.exe",
-    "rundll32.exe", "regasm.exe", "regsvcs.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "mshta.exe",
+    "regsvr32.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "installutil.exe",
+    "msiexec.exe",
+    "rundll32.exe",
+    "regasm.exe",
+    "regsvcs.exe",
 }
+
+SUSPICIOUS_CMDLINE_KEYWORDS = [
+    "http",
+    "ftp",
+    "encodedcommand",
+    "-enc",
+    "frombase64",
+    "iex",
+    "downloadstring",
+    "bypass",
+    "hidden",
+    "noprofile",
+    "invoke-expression",
+]
+
+SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
 
 
 # ─── POWERSHELL EVENT COLLECTION ─────────────────────────────────────────────
 
-def get_events(event_id: int, max_events: int = 500, hours_back: int = 24) -> list[dict]:
-    """Retrieve Windows Event Log entries via PowerShell Get-WinEvent."""
-    start_time = (datetime.datetime.now() - datetime.timedelta(hours=hours_back)).strftime("%Y-%m-%dT%H:%M:%S")
 
-    ps_cmd = f"""
+def build_ps_command(event_id: int, start_time: str, max_events: int = 500) -> str:
+    """Build the PowerShell script that exports Security events as JSON."""
+    return f"""
 $start = [datetime]::Parse('{start_time}')
 $filter = @{{
     LogName   = 'Security'
@@ -64,7 +102,9 @@ try {{
     $events = Get-WinEvent -FilterHashtable $filter -MaxEvents {max_events} -ErrorAction Stop
     $result = $events | ForEach-Object {{
         $xml = [xml]$_.ToXml()
-        $data = @{{ TimeCreated = $_.TimeCreated.ToString('o'); EventId = $_.Id; Message = $_.Message }}
+        $data = @{{
+            TimeCreated = $_.TimeCreated.ToString('o'); EventId = $_.Id; Message = $_.Message
+        }}
         foreach ($d in $xml.Event.EventData.Data) {{
             if ($d.Name) {{ $data[$d.Name] = $d.'#text' }}
         }}
@@ -75,18 +115,31 @@ try {{
     Write-Output '[]'
 }}
 """
+
+
+def parse_ps_json(raw: str) -> list[dict]:
+    """Parse PowerShell ConvertTo-Json output into a list of event dicts."""
+    raw = raw.strip()
+    if not raw or raw == "[]":
+        return []
+    parsed = json.loads(raw)
+    if isinstance(parsed, dict):
+        return [parsed]
+    return parsed if isinstance(parsed, list) else []
+
+
+def get_events(event_id: int, max_events: int = 500, hours_back: int = 24) -> list[dict]:
+    """Retrieve Windows Event Log entries via PowerShell Get-WinEvent."""
+    start = datetime.datetime.now() - datetime.timedelta(hours=hours_back)
+    ps_cmd = build_ps_command(event_id, start.strftime("%Y-%m-%dT%H:%M:%S"), max_events)
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-            capture_output=True, text=True, timeout=90
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
-        raw = result.stdout.strip()
-        if not raw or raw == "[]":
-            return []
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return [parsed]
-        return parsed if isinstance(parsed, list) else []
+        return parse_ps_json(result.stdout)
     except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
         return []
 
@@ -105,6 +158,7 @@ def parse_datetime(dt_str: str) -> datetime.datetime | None:
 
 
 # ─── DETECTION RULES ─────────────────────────────────────────────────────────
+
 
 def detect_brute_force(events_4625: list[dict]) -> list[dict]:
     """Detect brute force: many failed logons from same source IP or for same account."""
@@ -126,7 +180,7 @@ def detect_brute_force(events_4625: list[dict]) -> list[dict]:
 
     # Sliding window check per source IP
     for src_ip, timestamps in ip_attempts.items():
-        if src_ip in ("", "-", "UNKNOWN", "::1", "127.0.0.1"):
+        if src_ip in IGNORED_SOURCES:
             continue
         timestamps.sort()
         window_start = 0
@@ -136,15 +190,20 @@ def detect_brute_force(events_4625: list[dict]) -> list[dict]:
                 window_start += 1
             count_in_window = i - window_start + 1
             if count_in_window >= BRUTE_FORCE_THRESHOLD:
-                alerts.append({
-                    "type": "Brute Force",
-                    "severity": "High",
-                    "timestamp": ts.isoformat(),
-                    "source_ip": src_ip,
-                    "detail": f"Brute force detected: {count_in_window} failed logons from {src_ip} within {WINDOW_MINUTES} min window",
-                    "event_ids": [4625],
-                    "count": count_in_window,
-                })
+                alerts.append(
+                    {
+                        "type": "Brute Force",
+                        "severity": "High",
+                        "timestamp": ts.isoformat(),
+                        "source_ip": src_ip,
+                        "detail": (
+                            f"Brute force detected: {count_in_window} failed logons "
+                            f"from {src_ip} within {WINDOW_MINUTES} min window"
+                        ),
+                        "event_ids": [4625],
+                        "count": count_in_window,
+                    }
+                )
                 break  # one alert per source
 
     # Check per target user
@@ -152,25 +211,33 @@ def detect_brute_force(events_4625: list[dict]) -> list[dict]:
         if user in ("", "-", "UNKNOWN"):
             continue
         if len(timestamps) >= BRUTE_FORCE_THRESHOLD * 2:
-            alerts.append({
-                "type": "Account Attack",
-                "severity": "Medium",
-                "timestamp": max(timestamps).isoformat(),
-                "target_user": user,
-                "detail": f"Account '{user}' targeted: {len(timestamps)} failed logon attempts",
-                "event_ids": [4625],
-                "count": len(timestamps),
-            })
+            alerts.append(
+                {
+                    "type": "Account Attack",
+                    "severity": "Medium",
+                    "timestamp": max(timestamps).isoformat(),
+                    "target_user": user,
+                    "detail": f"Account '{user}' targeted: {len(timestamps)} failed logon attempts",
+                    "event_ids": [4625],
+                    "count": len(timestamps),
+                }
+            )
 
     return alerts
 
 
 def detect_privilege_escalation(events_4672: list[dict], events_4688: list[dict]) -> list[dict]:
-    """Detect privilege escalation: 4672 followed by suspicious 4688 within short window."""
-    alerts = []
-    print(f"[*] Analyzing privilege escalation ({len(events_4672)} privilege events, {len(events_4688)} process events)...")
+    """Detect privilege escalation: 4672 followed by a suspicious 4688 within a short window.
 
-    # Index 4688 events by subject/time
+    Only processes in SUSPICIOUS_PROCESSES (Critical) or LOLBAS_PROCESSES (High)
+    launched by the same user up to PRIV_ESC_WINDOW_SECONDS after the 4672 are flagged.
+    """
+    alerts = []
+    print(
+        f"[*] Analyzing privilege escalation ({len(events_4672)} privilege events, "
+        f"{len(events_4688)} process events)..."
+    )
+
     priv_sessions: dict[str, list[datetime.datetime]] = defaultdict(list)
     for ev in events_4672:
         user = ev.get("SubjectUserName", ev.get("TargetUserName", ""))
@@ -178,7 +245,6 @@ def detect_privilege_escalation(events_4672: list[dict], events_4688: list[dict]
         if user and ts:
             priv_sessions[user.lower()].append(ts)
 
-    # For each 4688 after a 4672 for the same user within 2 minutes
     for ev in events_4688:
         proc_name = (ev.get("NewProcessName") or ev.get("ProcessName") or "").lower()
         user = ev.get("SubjectUserName", "").lower()
@@ -187,23 +253,30 @@ def detect_privilege_escalation(events_4672: list[dict], events_4688: list[dict]
         if not ts or not user:
             continue
 
-        suspicious = Path(proc_name).name in SUSPICIOUS_PROCESSES or Path(proc_name).name in LOLBAS_PROCESSES
+        exe = Path(proc_name.replace("\\", "/")).name
+        suspicious = exe in SUSPICIOUS_PROCESSES or exe in LOLBAS_PROCESSES
+        if not suspicious:
+            continue
 
-        if user in priv_sessions:
-            for priv_ts in priv_sessions[user]:
-                delta = (ts - priv_ts).total_seconds()
-                if 0 <= delta <= 120:  # within 2 minutes after privilege grant
-                    severity = "Critical" if Path(proc_name).name in SUSPICIOUS_PROCESSES else "High"
-                    alerts.append({
+        for priv_ts in priv_sessions.get(user, []):
+            delta = (ts - priv_ts).total_seconds()
+            if 0 <= delta <= PRIV_ESC_WINDOW_SECONDS:
+                severity = "Critical" if exe in SUSPICIOUS_PROCESSES else "High"
+                alerts.append(
+                    {
                         "type": "Privilege Escalation",
                         "severity": severity,
                         "timestamp": ts.isoformat(),
                         "target_user": user,
-                        "detail": f"User '{user}' received elevated privileges (4672) then launched '{Path(proc_name).name}' within {int(delta)}s",
+                        "detail": (
+                            f"User '{user}' received elevated privileges (4672) "
+                            f"then launched '{exe}' within {int(delta)}s"
+                        ),
                         "event_ids": [4672, 4688],
                         "process": proc_name,
-                    })
-                    break
+                    }
+                )
+                break
 
     return alerts
 
@@ -225,7 +298,7 @@ def detect_lateral_movement(events_4624: list[dict]) -> list[dict]:
         src_ip = ev.get("IpAddress", ev.get("WorkstationName", ""))
         ts = parse_datetime(ev.get("TimeCreated", ""))
 
-        if not user or user.endswith("$") or src_ip in ("", "-", "::1", "127.0.0.1", "UNKNOWN"):
+        if not user or user.endswith("$") or src_ip in IGNORED_SOURCES:
             continue
 
         type3_logins[user].add(src_ip)
@@ -236,16 +309,22 @@ def detect_lateral_movement(events_4624: list[dict]) -> list[dict]:
         if len(src_ips) >= LATERAL_MOVEMENT_THRESHOLD:
             times = type3_times.get(user, [])
             ts_str = max(times).isoformat() if times else ""
-            alerts.append({
-                "type": "Lateral Movement",
-                "severity": "High",
-                "timestamp": ts_str,
-                "target_user": user,
-                "detail": f"User '{user}' authenticated via network (Type 3) from {len(src_ips)} different sources: {', '.join(list(src_ips)[:5])}",
-                "event_ids": [4624],
-                "source_count": len(src_ips),
-                "sources": list(src_ips),
-            })
+            sources = sorted(src_ips)
+            alerts.append(
+                {
+                    "type": "Lateral Movement",
+                    "severity": "High",
+                    "timestamp": ts_str,
+                    "target_user": user,
+                    "detail": (
+                        f"User '{user}' authenticated via network (Type 3) from "
+                        f"{len(src_ips)} different sources: {', '.join(sources[:5])}"
+                    ),
+                    "event_ids": [4624],
+                    "source_count": len(src_ips),
+                    "sources": sources,
+                }
+            )
 
     return alerts
 
@@ -257,15 +336,16 @@ def detect_account_creation(events_4720: list[dict]) -> list[dict]:
     for ev in events_4720:
         new_user = ev.get("TargetUserName", "UNKNOWN")
         creator = ev.get("SubjectUserName", "UNKNOWN")
-        ts = ev.get("TimeCreated", "")
-        alerts.append({
-            "type": "Account Created",
-            "severity": "Medium",
-            "timestamp": ts,
-            "target_user": new_user,
-            "detail": f"New local account '{new_user}' created by '{creator}'",
-            "event_ids": [4720],
-        })
+        alerts.append(
+            {
+                "type": "Account Created",
+                "severity": "Medium",
+                "timestamp": ev.get("TimeCreated", ""),
+                "target_user": new_user,
+                "detail": f"New local account '{new_user}' created by '{creator}'",
+                "event_ids": [4720],
+            }
+        )
     return alerts
 
 
@@ -274,15 +354,19 @@ def detect_audit_log_cleared(events_1102: list[dict]) -> list[dict]:
     alerts = []
     for ev in events_1102:
         user = ev.get("SubjectUserName", "UNKNOWN")
-        ts = ev.get("TimeCreated", "")
-        alerts.append({
-            "type": "Audit Log Cleared",
-            "severity": "Critical",
-            "timestamp": ts,
-            "target_user": user,
-            "detail": f"Security audit log cleared by '{user}' — possible anti-forensics/covering tracks",
-            "event_ids": [1102],
-        })
+        alerts.append(
+            {
+                "type": "Audit Log Cleared",
+                "severity": "Critical",
+                "timestamp": ev.get("TimeCreated", ""),
+                "target_user": user,
+                "detail": (
+                    f"Security audit log cleared by '{user}' — "
+                    "possible anti-forensics/covering tracks"
+                ),
+                "event_ids": [1102],
+            }
+        )
     return alerts
 
 
@@ -294,23 +378,32 @@ def detect_account_lockouts(events_4740: list[dict]) -> list[dict]:
     for ev in events_4740:
         user = ev.get("TargetUserName", "UNKNOWN")
         caller = ev.get("TargetDomainName", ev.get("SubjectUserName", "UNKNOWN"))
-        ts = ev.get("TimeCreated", "")
         lockout_counts[user] += 1
-        lockout_details[user] = {"caller": caller, "ts": ts}
+        lockout_details[user] = {"caller": caller, "ts": ev.get("TimeCreated", "")}
 
     for user, count in lockout_counts.items():
         info = lockout_details[user]
-        severity = "Critical" if count >= 5 else "High"
-        alerts.append({
-            "type": "Account Lockout",
-            "severity": severity,
-            "timestamp": info["ts"],
-            "target_user": user,
-            "detail": f"Account '{user}' locked out {count} time(s). Caller machine: {info['caller']}",
-            "event_ids": [4740],
-            "count": count,
-        })
+        severity = "Critical" if count >= LOCKOUT_CRITICAL_THRESHOLD else "High"
+        alerts.append(
+            {
+                "type": "Account Lockout",
+                "severity": severity,
+                "timestamp": info["ts"],
+                "target_user": user,
+                "detail": (
+                    f"Account '{user}' locked out {count} time(s). Caller machine: {info['caller']}"
+                ),
+                "event_ids": [4740],
+                "count": count,
+            }
+        )
     return alerts
+
+
+def has_suspicious_cmdline(cmdline: str) -> bool:
+    """Return True if the command line contains a download/obfuscation keyword."""
+    lowered = str(cmdline).lower()
+    return any(kw in lowered for kw in SUSPICIOUS_CMDLINE_KEYWORDS)
 
 
 def detect_suspicious_processes_in_events(events_4688: list[dict]) -> list[dict]:
@@ -319,119 +412,192 @@ def detect_suspicious_processes_in_events(events_4688: list[dict]) -> list[dict]
     print(f"[*] Analyzing process creation events ({len(events_4688)} events)...")
     for ev in events_4688:
         proc_path = ev.get("NewProcessName") or ev.get("ProcessName") or ""
-        proc_name = Path(proc_path).name.lower()
+        proc_name = Path(proc_path.replace("\\", "/")).name.lower()
         parent = (ev.get("ParentProcessName") or "").lower()
+        parent_name = Path(parent.replace("\\", "/")).name
         user = ev.get("SubjectUserName", "UNKNOWN")
         ts = ev.get("TimeCreated", "")
         cmdline = ev.get("CommandLine", ev.get("ProcessCommandLine", ""))
 
         if proc_name in SUSPICIOUS_PROCESSES:
-            alerts.append({
-                "type": "Known Malware Process",
-                "severity": "Critical",
-                "timestamp": ts,
-                "target_user": user,
-                "detail": f"Known malware '{proc_name}' executed by '{user}' (parent: {Path(parent).name}). CMD: {str(cmdline)[:100]}",
-                "event_ids": [4688],
-                "process": proc_path,
-            })
-        elif proc_name in LOLBAS_PROCESSES:
-            # Only flag if unusual parent or suspicious cmdline
-            suspicious_cmd = any(kw in str(cmdline).lower() for kw in [
-                "http", "ftp", "encodedcommand", "-enc", "frombase64", "iex", "downloadstring",
-                "bypass", "hidden", "noprofile", "invoke-expression"
-            ])
-            if suspicious_cmd:
-                alerts.append({
+            alerts.append(
+                {
+                    "type": "Known Malware Process",
+                    "severity": "Critical",
+                    "timestamp": ts,
+                    "target_user": user,
+                    "detail": (
+                        f"Known malware '{proc_name}' executed by '{user}' "
+                        f"(parent: {parent_name}). CMD: {str(cmdline)[:100]}"
+                    ),
+                    "event_ids": [4688],
+                    "process": proc_path,
+                }
+            )
+        elif proc_name in LOLBAS_PROCESSES and has_suspicious_cmdline(cmdline):
+            alerts.append(
+                {
                     "type": "LOLBaS Abuse",
                     "severity": "High",
                     "timestamp": ts,
                     "target_user": user,
-                    "detail": f"LOLBaS '{proc_name}' with suspicious args by '{user}': {str(cmdline)[:120]}",
+                    "detail": (
+                        f"LOLBaS '{proc_name}' with suspicious args by '{user}': "
+                        f"{str(cmdline)[:120]}"
+                    ),
                     "event_ids": [4688],
                     "process": proc_path,
-                })
+                }
+            )
     return alerts
+
+
+def run_detections(events: dict[int, list[dict]]) -> list[dict]:
+    """Run every detection rule over events keyed by Event ID and return sorted alerts."""
+
+    def ev(eid: int) -> list[dict]:
+        return events.get(eid, [])
+
+    all_alerts: list[dict] = []
+    all_alerts.extend(detect_brute_force(ev(EID_LOGON_FAILURE)))
+    all_alerts.extend(detect_privilege_escalation(ev(EID_SPECIAL_LOGON), ev(EID_PROCESS_CREATE)))
+    all_alerts.extend(detect_lateral_movement(ev(EID_LOGON_SUCCESS)))
+    all_alerts.extend(detect_account_creation(ev(EID_ACCOUNT_CREATED)))
+    all_alerts.extend(detect_audit_log_cleared(ev(EID_AUDIT_CLEARED)))
+    all_alerts.extend(detect_account_lockouts(ev(EID_ACCOUNT_LOCKED)))
+    all_alerts.extend(detect_suspicious_processes_in_events(ev(EID_PROCESS_CREATE)))
+    return sort_alerts(all_alerts)
+
+
+def sort_alerts(alerts: list[dict]) -> list[dict]:
+    """Sort by severity (Critical first), then timestamp."""
+    return sorted(
+        alerts,
+        key=lambda x: (SEVERITY_ORDER.get(x.get("severity", "Info"), 4), x.get("timestamp", "")),
+    )
+
+
+def severity_counts(alerts: list[dict]) -> Counter:
+    return Counter(a.get("severity") for a in alerts)
 
 
 # ─── REPORT GENERATION ────────────────────────────────────────────────────────
 
+
 def severity_color(sev: str) -> str:
-    return {"Critical": "#ff4444", "High": "#ff8800", "Medium": "#ffdd00", "Low": "#00d4ff", "Info": "#aaaaaa"}.get(sev, "#fff")
+    return {
+        "Critical": "#ff4444",
+        "High": "#ff8800",
+        "Medium": "#ffdd00",
+        "Low": "#00d4ff",
+        "Info": "#aaaaaa",
+    }.get(sev, "#fff")
 
 
-def generate_html_report(all_alerts: list[dict], output_path: str) -> None:
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    hostname = socket.gethostname()
-    from collections import Counter as C
-    counts = C(a["severity"] for a in all_alerts)
+REPORT_CSS = """
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:#020c1b; color:#ccd6f6; font-family:'Segoe UI',monospace; padding:30px; }
+  h1 { color:#00d4ff; font-size:26px; letter-spacing:2px; margin-bottom:4px; }
+  .sub { color:#8892b0; font-size:13px; margin-bottom:24px; }
+  .cards { display:flex; gap:20px; flex-wrap:wrap; margin-bottom:28px; }
+  .card { background:#0a192f; border:1px solid #1e3a5f; border-radius:8px; padding:14px 22px; }
+  .card .lbl { color:#8892b0; font-size:11px; text-transform:uppercase; letter-spacing:1px; }
+  .card .val { font-size:22px; font-weight:bold; margin-top:4px; }
+  table { width:100%; border-collapse:collapse; }
+  th { background:#0a192f; color:#00d4ff; padding:10px; font-size:11px; text-transform:uppercase;
+       letter-spacing:1px; border-bottom:2px solid #1e3a5f; text-align:left; }
+  td { padding:9px 10px; border-bottom:1px solid #0d2137; vertical-align:top; }
+  tr:hover td { background:#0d2137; }
+  .section { color:#00d4ff; font-size:15px; margin:28px 0 10px; border-bottom:1px solid #1e3a5f;
+             padding-bottom:6px; text-transform:uppercase; letter-spacing:2px; }
+  .empty { color:#00ff88; text-align:center; padding:30px; font-size:16px; }
+  .badge { color:#000; padding:2px 8px; border-radius:4px; font-weight:bold; font-size:11px; }
+  footer { margin-top:36px; color:#4a5568; font-size:12px; text-align:center;
+           border-top:1px solid #1e3a5f; padding-top:14px; }
+"""
+
+
+def render_html_report(all_alerts: list[dict], hostname: str, timestamp: str) -> str:
+    """Render the alert timeline as a standalone HTML page (all fields HTML-escaped)."""
+    esc = html.escape
+    counts = severity_counts(all_alerts)
     total = len(all_alerts)
 
     timeline_rows = ""
-    for i, a in enumerate(all_alerts, 1):
+    for a in all_alerts:
         sc = severity_color(a["severity"])
         ts = a.get("timestamp", "")[:19].replace("T", " ")
         eids = ", ".join(str(e) for e in a.get("event_ids", []))
+        who = a.get("target_user", a.get("source_ip", ""))
         timeline_rows += f"""
         <tr>
-          <td style="color:#8892b0;font-size:12px;white-space:nowrap">{ts}</td>
-          <td><span style="background:{sc};color:#000;padding:2px 8px;border-radius:4px;font-weight:bold;font-size:11px">{a['severity']}</span></td>
-          <td style="color:#00d4ff;font-size:13px">{a['type']}</td>
-          <td style="color:#e0e0e0;font-size:12px">{a['detail']}</td>
-          <td style="color:#8892b0;font-size:11px">{a.get('target_user', a.get('source_ip',''))}</td>
+          <td style="color:#8892b0;font-size:12px;white-space:nowrap">{esc(ts)}</td>
+          <td><span class="badge" style="background:{sc}">{esc(a["severity"])}</span></td>
+          <td style="color:#00d4ff;font-size:13px">{esc(a["type"])}</td>
+          <td style="color:#e0e0e0;font-size:12px">{esc(a["detail"])}</td>
+          <td style="color:#8892b0;font-size:11px">{esc(str(who))}</td>
           <td style="color:#4a5568;font-size:11px">{eids}</td>
         </tr>"""
 
-    html = f"""<!DOCTYPE html>
+    if all_alerts:
+        body = (
+            "<table><thead><tr><th>Timestamp</th><th>Severity</th><th>Attack Type</th>"
+            "<th>Detail</th><th>User/Source</th><th>Event IDs</th></tr></thead><tbody>"
+            + timeline_rows
+            + "</tbody></table>"
+        )
+    else:
+        body = '<div class="empty">No attack patterns detected.</div>'
+
+    host = esc(hostname)
+    return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<title>Event Log Analysis — {hostname}</title>
-<style>
-  * {{ box-sizing:border-box; margin:0; padding:0; }}
-  body {{ background:#020c1b; color:#ccd6f6; font-family:'Segoe UI',monospace; padding:30px; }}
-  h1 {{ color:#00d4ff; font-size:26px; letter-spacing:2px; margin-bottom:4px; }}
-  .sub {{ color:#8892b0; font-size:13px; margin-bottom:24px; }}
-  .cards {{ display:flex; gap:20px; flex-wrap:wrap; margin-bottom:28px; }}
-  .card {{ background:#0a192f; border:1px solid #1e3a5f; border-radius:8px; padding:14px 22px; }}
-  .card .lbl {{ color:#8892b0; font-size:11px; text-transform:uppercase; letter-spacing:1px; }}
-  .card .val {{ font-size:22px; font-weight:bold; margin-top:4px; }}
-  table {{ width:100%; border-collapse:collapse; }}
-  th {{ background:#0a192f; color:#00d4ff; padding:10px; font-size:11px; text-transform:uppercase; letter-spacing:1px; border-bottom:2px solid #1e3a5f; text-align:left; }}
-  td {{ padding:9px 10px; border-bottom:1px solid #0d2137; vertical-align:top; }}
-  tr:hover td {{ background:#0d2137; }}
-  .section {{ color:#00d4ff; font-size:15px; margin:28px 0 10px; border-bottom:1px solid #1e3a5f; padding-bottom:6px; text-transform:uppercase; letter-spacing:2px; }}
-  .empty {{ color:#00ff88; text-align:center; padding:30px; font-size:16px; }}
-  footer {{ margin-top:36px; color:#4a5568; font-size:12px; text-align:center; border-top:1px solid #1e3a5f; padding-top:14px; }}
-</style>
+<title>Event Log Analysis — {host}</title>
+<style>{REPORT_CSS}</style>
 </head>
 <body>
 <h1>WINDOWS EVENT LOG ANALYZER</h1>
-<div class="sub">Attack Pattern Detection Report — {hostname} — {timestamp}</div>
+<div class="sub">Attack Pattern Detection Report — {host} — {timestamp}</div>
 <div class="cards">
-  <div class="card"><div class="lbl">Total Alerts</div><div class="val" style="color:#00d4ff">{total}</div></div>
-  <div class="card"><div class="lbl">Critical</div><div class="val" style="color:#ff4444">{counts['Critical']}</div></div>
-  <div class="card"><div class="lbl">High</div><div class="val" style="color:#ff8800">{counts['High']}</div></div>
-  <div class="card"><div class="lbl">Medium</div><div class="val" style="color:#ffdd00">{counts['Medium']}</div></div>
+  <div class="card"><div class="lbl">Total Alerts</div>
+    <div class="val" style="color:#00d4ff">{total}</div></div>
+  <div class="card"><div class="lbl">Critical</div>
+    <div class="val" style="color:#ff4444">{counts["Critical"]}</div></div>
+  <div class="card"><div class="lbl">High</div>
+    <div class="val" style="color:#ff8800">{counts["High"]}</div></div>
+  <div class="card"><div class="lbl">Medium</div>
+    <div class="val" style="color:#ffdd00">{counts["Medium"]}</div></div>
 </div>
 <div class="section">Attack Timeline</div>
-{"<table><thead><tr><th>Timestamp</th><th>Severity</th><th>Attack Type</th><th>Detail</th><th>User/Source</th><th>Event IDs</th></tr></thead><tbody>" + timeline_rows + "</tbody></table>" if all_alerts else '<div class="empty">No attack patterns detected.</div>'}
+{body}
 <footer>TrustIT — Log Analyzer v1.0 | {timestamp}</footer>
 </body>
 </html>"""
 
+
+def generate_html_report(all_alerts: list[dict], output_path: str) -> None:
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    content = render_html_report(all_alerts, socket.gethostname(), timestamp)
     with open(output_path, "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(content)
     print(f"[+] HTML report: {output_path}")
 
 
-def generate_json_report(all_alerts: list[dict], output_path: str) -> None:
-    report = {
-        "generated": datetime.datetime.now().isoformat(),
-        "hostname": socket.gethostname(),
+def build_json_report(all_alerts: list[dict], hostname: str, generated: str) -> dict:
+    return {
+        "generated": generated,
+        "hostname": hostname,
         "total_alerts": len(all_alerts),
         "alerts": all_alerts,
     }
+
+
+def generate_json_report(all_alerts: list[dict], output_path: str) -> None:
+    report = build_json_report(
+        all_alerts, socket.gethostname(), datetime.datetime.now().isoformat()
+    )
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     print(f"[+] JSON report: {output_path}")
@@ -439,13 +605,19 @@ def generate_json_report(all_alerts: list[dict], output_path: str) -> None:
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 
-def main():
-    hours_back = 24
-    if len(sys.argv) > 1:
+
+def parse_hours_arg(argv: list[str]) -> int:
+    """Return the look-back window in hours from argv[1]; default 24 on missing/invalid."""
+    if len(argv) > 1:
         try:
-            hours_back = int(sys.argv[1])
+            return int(argv[1])
         except ValueError:
             pass
+    return DEFAULT_HOURS_BACK
+
+
+def main(argv: list[str] | None = None) -> int:
+    hours_back = parse_hours_arg(sys.argv if argv is None else argv)
 
     print("=" * 60)
     print("  WINDOWS EVENT LOG ANALYZER v1.0 — TrustIT")
@@ -454,33 +626,25 @@ def main():
     print("=" * 60)
 
     # Collect events
-    events_4625 = get_events(EID_LOGON_FAILURE,   hours_back=hours_back)
-    events_4672 = get_events(EID_SPECIAL_LOGON,   hours_back=hours_back)
-    events_4688 = get_events(EID_PROCESS_CREATE,  hours_back=hours_back)
-    events_4720 = get_events(EID_ACCOUNT_CREATED, hours_back=hours_back)
-    events_4624 = get_events(EID_LOGON_SUCCESS,   hours_back=hours_back)
-    events_4740 = get_events(EID_ACCOUNT_LOCKED,  hours_back=hours_back)
-    events_1102 = get_events(EID_AUDIT_CLEARED,   hours_back=hours_back)
+    event_ids = (
+        EID_LOGON_FAILURE,
+        EID_SPECIAL_LOGON,
+        EID_PROCESS_CREATE,
+        EID_ACCOUNT_CREATED,
+        EID_LOGON_SUCCESS,
+        EID_ACCOUNT_LOCKED,
+        EID_AUDIT_CLEARED,
+    )
+    events = {eid: get_events(eid, hours_back=hours_back) for eid in event_ids}
 
-    # Run detections
-    all_alerts: list[dict] = []
-    all_alerts.extend(detect_brute_force(events_4625))
-    all_alerts.extend(detect_privilege_escalation(events_4672, events_4688))
-    all_alerts.extend(detect_lateral_movement(events_4624))
-    all_alerts.extend(detect_account_creation(events_4720))
-    all_alerts.extend(detect_audit_log_cleared(events_1102))
-    all_alerts.extend(detect_account_lockouts(events_4740))
-    all_alerts.extend(detect_suspicious_processes_in_events(events_4688))
-
-    # Sort by severity then timestamp
-    sev_order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
-    all_alerts.sort(key=lambda x: (sev_order.get(x.get("severity", "Info"), 4), x.get("timestamp", "")))
+    # Run detections (sorted by severity, then timestamp)
+    all_alerts = run_detections(events)
 
     print(f"\n[SUMMARY] {len(all_alerts)} alerts generated")
+    counts = severity_counts(all_alerts)
     for s in ("Critical", "High", "Medium", "Low"):
-        c = sum(1 for a in all_alerts if a.get("severity") == s)
-        if c:
-            print(f"  {s}: {c}")
+        if counts[s]:
+            print(f"  {s}: {counts[s]}")
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     script_dir = Path(__file__).parent
